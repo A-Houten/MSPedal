@@ -13,7 +13,7 @@ Key Features
 
 Current Status
 - **Firmware** — Near Completion: Awaiting Hardware Assembly for Final Testing
-- **Hardware** — Waiting on parts to arrive
-- **Repository contents** — Assembly source and timing diagram.
+- **Hardware** — Assembling the front end circuitry
+- **Repository contents** — Assembly source
 
 
