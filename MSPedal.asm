@@ -2,22 +2,12 @@
 ; MSPedal
 ; Author: Adam Houtenville
 
-; TODO: TX_ISR Logic is wrong. It doesn't really mean much to you.
-;		The latch needs to be triggered when the data is shifted out
-;		NOT when txbuff is ready.
-;		The SPI and CPU clocks are the same source, so just raise the sync pin
-;		like 32 cycles later or something.
-;		It doesn't really matter, the DAC writes are not the main timing
-;		constraint anymore.
-; 		Maybe another timer ISR to schedule the latch or just hard code it
-;		to save cycles.
-;		There is still a lot of dead time so an ISR would be fine.
+
 
 ; TODO: Fix Cycle timing:
 ;		Cycle timing doesnt really matter. The DAC writes and ADC samples are spaced well enough
 
-; TODO: Implement UCBUSY polling based SPI transfer
-; TODO: Test SPI transfer on SCOPE
+
 ;-------------------------------------------------------------------------------
 ; Comment Structure
 ;-------------------------------------------------------------------------------
@@ -28,6 +18,7 @@
 ;								; notes cont.
 ; instruction...
 
+; IGNORE CYCLE COUNTS: I have not updated them and the timing isn't that tight anyway
 
 ;-------------------------------------------------------------------------------
 ; SPI Configuration
@@ -45,32 +36,27 @@
 ; 		Call it an even 30mHz sample rate for an even 800 cycles
 
 ;-------------------------------------------------------------------------------
-; Timing (Worst Case: All Effects + Delay + One Buffer Wrap)
+; General Sample to Sample Timing (ALL EFFECTS)
 ;-------------------------------------------------------------------------------
-; Ignore first fall through (No sample so nothing really happens)
-; Sample ISR:
-; 		Total Cycles: 46
-;		DAC Write at: 23
-;
-; TX_ISR (Follows Immediately after):
-;		Total Cycles: 16
-;
-; [ Subtotal: 62 ]
-;
-; Effect Loop:
-; 		Increment Pointers:
-;				Cycle Total: 12 (Because of offset only one can wrap at a time)
-;		Fuzz:
-;				Cycle Total (Including Check): 23
-;
-; [ Subtotal: 85 ]
-;
+; [SAMPLE_ISR][LATCH_ISR][FUZZ]...[DEAD TIME]...[DELAY_ISR][LATCH_ISR]...[DEAD TIME]...[SAMPLE_ISR]
+;								 	   |
+;							  (EFFECT_SELECTOR_LOOP)
+
+;-------------------------------------------------------------------------------
+; TIMER USE
+;-------------------------------------------------------------------------------
+; Timer B0:
+;			Sample Rate (CCR0)
+; Timer B1:
+;			Delay Scheduling (CCR0)
+; Timer B2:
+;			DAC Latch Scheduling (CCR0)
 
 
 ;-------------------------------------------------------------------------------
 ; GPIO USE
 ;-------------------------------------------------------------------------------
-; P1.7: DAC Synch Pin : Latched in TX_ISR
+; P2.2: DAC Synch Pin : Latched in Latch ISR
 ; P1.6: Delay Enabler : Checked DELAY_ISR
 ; P1.4: Fuzz Enabler : Checked Effect Loop (EFFECT_1_CHECK)
 
@@ -113,7 +99,7 @@
 ; R7 trails one stored sample behind R8 and is synched to it
 ; [Sample 0] [Sample 1] [Sample 2] [Sample 3] [Sample 4] [R7: Write] [R8: Read]...
 
-; Timing: [Write] - [Increment] - [Read] - [Write] - [Increment] - [Read]
+; Timing: [Write] - [Increment] - [Read] - [Write] - [Increment] - [Read]...
 ;===============================================================================
 ;
 
@@ -195,18 +181,23 @@ StopWDT     mov.w   #WDTPW|WDTHOLD,&WDTCTL  ; Stop watchdog timer
 			mov 	#0, R15
 
 
-	; Timer Setup for ADC Sample Rate
-
-
-			mov		#0, &TB0CCR1			; This will be filled when delay is enabled
-
+	; TIMER B0 setup (Sampling timer)
 			mov		#CCIE, &TB0CCTL0			; enable CCR0 interrupt
 			mov		#TBSSEL__SMCLK + MC__UP + TBCLR, &TB0CTL
 
+	; TIMER B1 setup (Delay Scheduler)
+			mov		#CCIE, &TB1CCTL0			; enable CCR0 interrupt
+			mov		#TBSSEL__SMCLK + MC__UP + TBCLR, &TB1CTL
+
+	; TIMER B2 setup (Latch Scheduler)
+			mov		#CCIE, &TB2CCTL0			; enable CCR0 interrupt
+			mov		#TBSSEL__SMCLK + MC__UP + TBCLR, &TB2CTL
+
+
 
 	; DAC Sync Pin
-			bis.b	#BIT7, &P1DIR			; Set P1.7 as output
-			bic.b	#BIT7, &P1OUT			; Ensure it is held low
+			bis.b	#BIT2, &P2DIR			; Set P2.2 as output
+			bic.b	#BIT2, &P2OUT			; Ensure it is held low
 
 	; SPI Setup
 			bis		#UCSWRST, &UCA0CTLW0	; Hold in reset
@@ -230,35 +221,44 @@ StopWDT     mov.w   #WDTPW|WDTHOLD,&WDTCTL  ; Stop watchdog timer
 			bic		#ADCENC, &ADCCTL0
 			mov		#ADCSHT_11 + ADCON, &ADCCTL0
 			mov		#ADCSHP + ADCSHS_0 + ADCCONSEQ_2 + ADCSSEL_3, &ADCCTL1
-			mov		#ADCRES_2, &ADCCTL2
+			mov.b	#ADCRES_2, &ADCCTL2
 			mov.b	#ADCINCH_0, &ADCMCTL0
 			bis		#ADCENC, &ADCCTL0
 
 
 	; SWITCH SETUP
 
-		; FUZZ BUTTON = P1.4
-			bic.b	#BIT4, &P1DIR			; Set P1.4 as an input
-			bis.b	#BIT4, &P1REN			; select internal resistor
-			bis.b	#BIT4, &P1OUT			; and make it a pullup
-
-		; DELAY BUTTON = P1.6
-			bic.b	#BIT6, &P1DIR			; Set P1.6 as an input
-			bis.b	#BIT6, &P1REN			; select internal resistor
-			bis.b	#BIT6, &P1OUT			; and make it a pullup
+		; FUZZ BUTTON = P1.0
+			bic.b	#BIT0, &P1DIR			; Set P1.0 as an input (built in button)
+			bis.b	#BIT0, &P1REN			; select internal resistor
+			bis.b	#BIT0, &P1OUT			; and make it a pullup
 
 
 
-INITIALIZE_SAMPLE_TIMER
-			mov		#800, &TB0CCR0			; 24mHz / 30kHz ~ 800 (Cycle Budget)
-											; This is to give time for the 30us settling time of the ADC
-											; 30us at 24mHz = 720 cycles
-											; 80 cycles as a safety buffer
+		; DELAY BUTTON = P2.3
+			bic.b	#BIT3, &P2DIR			; Set P2.3 as an input
+			bis.b	#BIT3, &P2REN			; select internal resistor
+			bis.b	#BIT3, &P2OUT			; and make it a pullup
+
+
+
+INITIALIZE_TIMERS_INTERUPTS
+
+			mov		#0, &TB1CCR0
+			mov		#0, &TB2CCR0
 
 
 			nop
 			bis   #GIE, SR          ; Enable global interrupts
 			nop
+
+
+			mov		#CCIE, &TB0CCTL0
+			mov		#1024, &TB0CCR0			; 24mHz / 24kHz ~ 1204 (Cycle Budget)
+
+
+
+
 ;-------------------------------------------------------------------------------
 ; Effect Application Loop:
 ; Flow:
@@ -370,6 +370,9 @@ FUZZ_EXIT
 ; It just so happens to line up and give enough time for the data to go out.
 ;-------------------------------------------------------------------------------
 SAMPLE_ISR	; 6
+			bic		#CCIFG, &TB0CCTL0		; Clear interupt flag
+			bic		#CCIE, &TB0CCTL0		; Disable interupt
+
 
 			mov		R9, 0(R7) ; 4 cyc	; Store the latest processed sample
 										; R9 gets borked by the output section but
@@ -382,30 +385,36 @@ NEW_SAMPLE
 			mov		R14, R13	; 1
 			mov		R13, R12	; 1
 			mov		&ADCMEM0, R15 ; 3
-			bis.w   #ADCSC, &ADCCTL0
+			bis.w   #ADCSC, &ADCCTL0 ;
 
 OUTPUT
 			mov		R9, R6	; 1  	; Copy sample for masking
-									; R12 gets smashed by NEW_SAMPLE anyway
+
 
 			swpb	R9 ; 1			; Only the low byte is written to the DAC
 									; No need to mask
 
-			bic.b	#BIT7, &P1OUT ; 5		; Drive SYNC pin LOW
-			; 13; TXISR at 16 + 13 = 29 cycles
-			mov		R9, &UCA0TXBUF ; 3	; Write High Byte (Immediately to shift register?)
+			bic.b	#BIT2, &P2OUT ; 5		; Drive SYNC pin LOW
+
+			mov		R9, &UCA0TXBUF ; 3	; Write High Byte
 			mov		R6, &UCA0TXBUF	; 3	; Write Low Byte
+
+		; schedule latch
+			mov		#CCIE, &TB2CCTL0	; Cycle 51 from SAMPLE_ISR entry
+			mov		#16, &TB2CCR0
+
 
 
 SET_DELAY_TIMER	 ; Schedule Delay output
-			mov		#400, &TB0CCR1	 ; 5			; Set delay timer to go off in 299 cycles
-			mov		#CCIE, &TB0CCTL1 ; 5		; enable CCR1 interrupt
+			mov		#400, &TB1CCR0	 ; 5			; Set delay timer to go off in 299 cycles
+			mov		#CCIE, &TB1CCTL0 ; 5		; enable CCR1 interrupt
 
 
 
 SAMPLE_ISR_EXIT
 			bis.b	#BIT0, R5 ; 2
 			reti	; 5
+
 ; Total cycle cost from interrupt request to finishing return (46) Without loop
 
 
@@ -416,8 +425,10 @@ SAMPLE_ISR_EXIT
 ; DELAY
 ;-------------------------------------------------------------------------------
 DELAY_ISR
+			push	R9
 
-			bic.b 	#BIT4, &CCTL1		; disable the interupt
+			bic		#CCIFG, &TB1CCTL0		; Clear interupt flag
+			bic		#CCIE, &TB1CCTL0		; Disable interupt
 
 
 			bit.b	#BIT6, &P1IN		; Check if delay periferal is enabled
@@ -425,7 +436,7 @@ DELAY_ISR
 
 DELAY_OUTPUT
 
-			push	R9
+
 
 			mov		@R8, R9
 
@@ -434,15 +445,27 @@ DELAY_OUTPUT
 
 			swpb	R9
 
-			bic.b	#BIT7, &P1OUT		; Drive SYNC pin LOW
-			mov		R9, &UCA0TXBUF_SPI		; Write High Byte
-			mov		R12, &UCA0TXBUF_SPI		; Write Low Byte
+			bic.b	#BIT2, &P2OUT		; Drive SYNC pin LOW
+			mov		R9, &UCA0TXBUF		; Write High Byte
+			mov		R6, &UCA0TXBUF		; Write Low Byte
 
+			mov		#CCIE, &TB2CCTL0	; Cycle 51 from SAMPLE_ISR entry
+			mov		#16, &TB2CCR0
 
 DELAY_EXIT
-			pop		R9
-			bic.b	#BIT4, &CCTL1		; disable CCR1 interrupt
+			;pop		R9
 
+			reti
+
+
+
+;-------------------------------------------------------------------------------
+; LATCH_ISR
+;-------------------------------------------------------------------------------
+LATCH_ISR
+			bic		#CCIFG, &TB2CCTL0
+			bic		#CCIE, &TB2CCTL0
+			xor.b	#BIT2, &P2OUT
 			reti
 
 
@@ -461,7 +484,10 @@ DELAY_EXIT
             .sect 	TIMER0_B0_VECTOR
             .short 	SAMPLE_ISR
 
-            .sect 	TIMER0_B1_VECTOR
+            .sect 	TIMER1_B0_VECTOR
             .short 	DELAY_ISR
+
+ 			.sect 	TIMER2_B0_VECTOR
+            .short 	LATCH_ISR
 
 
